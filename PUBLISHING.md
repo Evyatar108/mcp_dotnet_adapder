@@ -31,7 +31,11 @@ This guide covers all methods to publish and share the `dotnet-adapter` MCP serv
 
 1. **Navigate to the project directory:**
    ```bash
-   cd "C:\Users\evmitran\AppData\Roaming\Roo-Code\MCP\dotnet-adapter"
+   # Windows
+   cd "%APPDATA%\Roo-Code\MCP\dotnet-adapter"
+   
+   # macOS/Linux
+   cd ~/Library/Application\ Support/Roo-Code/MCP/dotnet-adapter
    ```
 
 2. **Initialize Git repository** (if not already done):
@@ -235,11 +239,14 @@ For quick sharing without GitHub or npm:
 
 1. **Clean the project:**
    ```bash
-   cd "C:\Users\evmitran\AppData\Roaming\Roo-Code\MCP\dotnet-adapter"
-   
-   # Remove node_modules and build
+   # Windows
+   cd "%APPDATA%\Roo-Code\MCP\dotnet-adapter"
    rmdir /s /q node_modules
    rmdir /s /q build
+   
+   # macOS/Linux
+   cd ~/Library/Application\ Support/Roo-Code/MCP/dotnet-adapter
+   rm -rf node_modules build
    ```
 
 2. **Create a ZIP file:**
