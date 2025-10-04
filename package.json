@@ -1,0 +1,48 @@
+{
+  "name": "dotnet-adapter",
+  "version": "0.1.0",
+  "description": "MCP server providing token-efficient .NET build and test tools for Roo Code",
+  "type": "module",
+  "bin": {
+    "dotnet-adapter": "./build/index.js"
+  },
+  "files": [
+    "build",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc && node -e \"require('fs').chmodSync('build/index.js', '755')\"",
+    "prepare": "npm run build",
+    "watch": "tsc --watch",
+    "inspector": "npx @modelcontextprotocol/inspector build/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "dotnet",
+    "csharp",
+    "testing",
+    "build",
+    "model-context-protocol",
+    "roo-code"
+  ],
+  "author": "",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yourusername/dotnet-adapter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yourusername/dotnet-adapter/issues"
+  },
+  "homepage": "https://github.com/yourusername/dotnet-adapter#readme",
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "0.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.24",
+    "typescript": "^5.3.3"
+  }
+}
