@@ -29,38 +29,6 @@ A Model Context Protocol (MCP) server that provides token-efficient .NET build a
   - Supports include parameter to format specific files
   - Uses dotnet format tool for consistent code style
 
-### Interactive Debugging Tools ✨ NEW
-
-- **`debug_start`** - Start debugging session (launch or attach)
-  - Launch new .NET process with debugging
-  - Attach to existing running process
-  - Support for entry point breakpoints
-
-- **`debug_set_breakpoint`** - Set breakpoints in source files
-  - Set multiple breakpoints at once
-  - Automatic breakpoint verification
-  - Support for conditional breakpoints (planned)
-
-- **`debug_continue`** - Resume execution until next breakpoint
-
-- **`debug_step_over`** - Execute current line (step over function calls)
-
-- **`debug_step_into`** - Step into function calls
-
-- **`debug_step_out`** - Execute until current function returns
-
-- **`debug_get_variables`** - Inspect local variables and arguments
-  - View locals, arguments, or all variables
-  - Support for expanding complex objects
-  - Formatted JSON output
-
-- **`debug_get_stacktrace`** - Get call stack at current location
-  - Configurable stack depth
-  - Full source location information
-
-- **`debug_stop`** - End debugging session
-  - Clean disconnect from process
-  - Option to terminate debugged process
 ## Installation
 
 ### Prerequisites
@@ -68,7 +36,6 @@ A Model Context Protocol (MCP) server that provides token-efficient .NET build a
 - Node.js (v16 or later)
 - .NET SDK 6.0+ installed and available in PATH
 - **For coverage tool**: `dotnet-coverage` global tool (see installation command below)
-- **For debugging tools**: vsdbg debugger (automatically installed with C# extension in VS Code)
 - Roo Code or another MCP-compatible client
 
 #### Installing dotnet-coverage Tool
@@ -271,130 +238,6 @@ After installation, restart your terminal/IDE to ensure the tool is in your PATH
 **Notes:**
 - Use `verify: true` to check if files need formatting without making changes
 - The tool uses `dotnet format` which respects .editorconfig settings
-- Returns detailed whitespace errors when formatting issues are found
-
-### Interactive Debugging
-
-#### Starting a Debug Session
-
-```javascript
-// Launch mode - start new process
-{
-  "tool": "debug_start",
-  "arguments": {
-    "mode": "launch",
-    "program": "d:/myapp/bin/Debug/net9.0/MyApp.dll",
-    "stopAtEntry": true
-  }
-}
-
-// Attach mode - connect to running process
-{
-  "tool": "debug_start",
-  "arguments": {
-    "mode": "attach",
-    "processId": 12345
-  }
-}
-```
-
-#### Setting Breakpoints
-
-```javascript
-{
-  "tool": "debug_set_breakpoint",
-  "arguments": {
-    "sessionId": "debug-abc123",
-    "file": "d:/myapp/Program.cs",
-    "lines": [25, 42, 58]
-  }
-}
-```
-
-#### Execution Control
-
-```javascript
-// Continue to next breakpoint
-{
-  "tool": "debug_continue",
-  "arguments": {
-    "sessionId": "debug-abc123"
-  }
-}
-
-// Step over current line
-{
-  "tool": "debug_step_over",
-  "arguments": {
-    "sessionId": "debug-abc123"
-  }
-}
-
-// Step into function
-{
-  "tool": "debug_step_into",
-  "arguments": {
-    "sessionId": "debug-abc123"
-  }
-}
-
-// Step out of function
-{
-  "tool": "debug_step_out",
-  "arguments": {
-    "sessionId": "debug-abc123"
-  }
-}
-```
-
-#### Inspecting Variables
-
-```javascript
-// Get all variables
-{
-  "tool": "debug_get_variables",
-  "arguments": {
-    "sessionId": "debug-abc123"
-  }
-}
-
-// Get only local variables
-{
-  "tool": "debug_get_variables",
-  "arguments": {
-    "sessionId": "debug-abc123",
-    "scope": "locals"
-  }
-}
-
-// Get call stack
-{
-  "tool": "debug_get_stacktrace",
-  "arguments": {
-    "sessionId": "debug-abc123",
-    "maxDepth": 10
-  }
-}
-```
-
-#### Stopping Debugging
-
-```javascript
-// Stop and detach (process continues)
-{
-  "tool": "debug_stop",
-  "arguments": {
-    "sessionId": "debug-abc123"
-  }
-}
-
-// Stop and terminate process
-{
-  "tool": "debug_stop",
-  "arguments": {
-    "sessionId": "debug-abc123",
-    "terminateDebuggee": true
-  }
 }
 ```
 
@@ -565,15 +408,11 @@ dotnet-adapter/
 │   ├── types/                      # TypeScript type definitions
 │   │   ├── common.ts              # Shared types
 │   │   ├── tool.ts                # Tool interfaces
-│   │   ├── coverage.ts            # Coverage-specific types
-│   │   └── debug.ts               # Debug/DAP types
+│   │   └── coverage.ts            # Coverage-specific types
 │   ├── services/                   # Core services
 │   │   ├── ProcessExecutor.ts     # Command execution abstraction
 │   │   ├── FileSystemService.ts   # File system operations
-│   │   ├── ProjectDiscovery.ts    # .NET project discovery
-│   │   ├── DAPClient.ts           # Debug Adapter Protocol client
-│   │   ├── DebugSession.ts        # Debug session management
-│   │   └── DebugSessionManager.ts # Multi-session orchestration
+│   │   └── ProjectDiscovery.ts    # .NET project discovery
 │   ├── tools/                      # Tool implementations
 │   │   ├── base/
 │   │   │   ├── BaseTool.ts        # Abstract base tool class
@@ -589,23 +428,14 @@ dotnet-adapter/
 │   │   │   ├── CoverageReporter.ts
 │   │   │   ├── CoverageConverter.ts
 │   │   │   └── DotnetCoverageTool.ts
-│   │   ├── format/
-│   │   │   ├── FormatOutputParser.ts
-│   │   │   └── DotnetFormatTool.ts
-│   │   └── debug/
-│   │       ├── DebugStartTool.ts
-│   │       ├── DebugSetBreakpointTool.ts
-│   │       ├── DebugContinueTool.ts
-│   │       ├── DebugStepTool.ts
-│   │       ├── DebugGetVariablesTool.ts
-│   │       ├── DebugGetStackTraceTool.ts
-│   │       └── DebugStopTool.ts
+│   │   └── format/
+│   │       ├── FormatOutputParser.ts
+│   │       └── DotnetFormatTool.ts
 │   └── registry/
 │       └── ToolRegistry.ts         # Dynamic tool registration
 ├── build/                          # Compiled JavaScript (generated)
 ├── test-projects/                  # Test projects for validation
 ├── docs/                           # Documentation
-│   ├── interactive-debugging-design.md  # Debug tool design doc
 │   └── refactoring-plan.md        # Architecture refactoring notes
 ├── package.json                    # Project metadata and dependencies
 ├── tsconfig.json                   # TypeScript configuration
@@ -658,14 +488,6 @@ Ensure:
 3. The test project can generate coverage data
 
 ## Version History
-
-- **0.4.0** - Interactive debugging support ✨
-  - Added 9 interactive debugging tools using vsdbg + DAP
-  - Support for breakpoints, stepping, and variable inspection
-  - Session-based debugging with multiple concurrent sessions
-  - Comprehensive stack trace and local variable viewing
-  - Launch and attach debugging modes
-  - Graceful session cleanup on shutdown
 
 - **0.3.0** - Architecture refactoring and format tool
   - Refactored to SOLID architecture with modular design
