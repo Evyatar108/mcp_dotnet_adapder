@@ -39,10 +39,12 @@
     "node": ">=16.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "0.6.0"
+    "@modelcontextprotocol/sdk": "0.6.0",
+    "xml2js": "^0.6.2"
   },
   "devDependencies": {
     "@types/node": "^20.11.24",
+    "@types/xml2js": "^0.4.14",
     "typescript": "^5.3.3"
   }
 }

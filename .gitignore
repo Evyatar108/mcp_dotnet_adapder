@@ -3,8 +3,8 @@ node_modules/
 package-lock.json
 
 # Build output
-build/
-dist/
+/build/
+/dist/
 
 # TypeScript
 *.tsbuildinfo
@@ -31,13 +31,12 @@ npm-debug.log*
 .env.*.local
 
 # Test coverage
-coverage/
+/coverage/
 .nyc_output/
 
 # Temporary files
 tmp/
 temp/
 
-# Development and testing (not included in published package)
-test-projects/
-docs/
+obj/
+bin/

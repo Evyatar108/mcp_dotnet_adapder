@@ -1,0 +1,1105 @@
+#!/usr/bin/env node
+
+/**
+ * .NET Adapter MCP Server
+ * 
+ * Provides token-efficient tools for running .NET build and test commands.
+ * Filters output to show only relevant information (errors, test results).
+ */
+
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import { spawn } from "child_process";
+import * as path from "path";
+import * as fs from "fs";
+import { parseStringPromise } from "xml2js";
+
+/**
+ * Execute a dotnet command and capture output
+ */
+async function executeDotnetCommand(
+  args: string[],
+  cwd: string
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolve) => {
+    const proc = spawn("dotnet", args, {
+      cwd,
+      shell: true,
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout.on("data", (data) => {
+      stdout += data.toString();
+    });
+
+    proc.stderr.on("data", (data) => {
+      stderr += data.toString();
+    });
+
+    proc.on("close", (code) => {
+      resolve({
+        stdout,
+        stderr,
+        exitCode: code || 0,
+      });
+    });
+  });
+}
+
+/**
+ * Find project or solution files in the working directory
+ */
+function findDotnetProjects(workingDir: string): {
+  solutions: string[];
+  projects: string[];
+} {
+  const solutions: string[] = [];
+  const projects: string[] = [];
+
+  try {
+    const files = fs.readdirSync(workingDir);
+    for (const file of files) {
+      if (file.endsWith(".sln")) {
+        solutions.push(file);
+      } else if (file.endsWith(".csproj")) {
+        projects.push(file);
+      }
+    }
+  } catch (error) {
+    // Directory might not exist or be accessible
+  }
+
+  return { solutions, projects };
+}
+
+/**
+ * Coverage data structures
+ */
+interface CoverageMetrics {
+  lineRate: number;
+  branchRate: number;
+}
+
+interface ClassCoverage {
+  name: string;
+  filename: string;
+  metrics: CoverageMetrics;
+  uncoveredLines: number[];
+}
+
+interface PackageCoverage {
+  name: string;
+  metrics: CoverageMetrics;
+  classes: ClassCoverage[];
+}
+
+interface CoverageData {
+  overall: CoverageMetrics;
+  packages: PackageCoverage[];
+}
+
+/**
+ * Find coverage.cobertura.xml file in directory (recursive)
+ */
+function findCoverageFile(directory: string): string | null {
+  try {
+    const files = fs.readdirSync(directory);
+    for (const file of files) {
+      const fullPath = path.join(directory, file);
+      const stat = fs.statSync(fullPath);
+      
+      if (stat.isDirectory()) {
+        const found = findCoverageFile(fullPath);
+        if (found) return found;
+      } else if (file === "coverage.cobertura.xml") {
+        return fullPath;
+      }
+    }
+  } catch (error) {
+    // Directory not accessible
+  }
+  return null;
+}
+
+/**
+ * Parse Cobertura XML coverage file
+ */
+async function parseCoverageXml(xmlPath: string): Promise<CoverageData> {
+  const xmlContent = fs.readFileSync(xmlPath, "utf-8");
+  const parsed = await parseStringPromise(xmlContent);
+
+  const coverage = parsed.coverage;
+  const overall: CoverageMetrics = {
+    lineRate: parseFloat(coverage.$["line-rate"]),
+    branchRate: parseFloat(coverage.$["branch-rate"]),
+  };
+
+  const packages: PackageCoverage[] = [];
+  if (coverage.packages && coverage.packages[0] && coverage.packages[0].package) {
+    for (const pkg of coverage.packages[0].package) {
+      const classes: ClassCoverage[] = [];
+      
+      if (pkg.classes && pkg.classes[0] && pkg.classes[0].class) {
+        for (const cls of pkg.classes[0].class) {
+          const uncoveredLines: number[] = [];
+          
+          if (cls.lines && cls.lines[0] && cls.lines[0].line) {
+            for (const line of cls.lines[0].line) {
+              if (line.$.hits === "0") {
+                uncoveredLines.push(parseInt(line.$.number));
+              }
+            }
+          }
+
+          classes.push({
+            name: cls.$.name,
+            filename: cls.$.filename,
+            metrics: {
+              lineRate: parseFloat(cls.$["line-rate"]),
+              branchRate: parseFloat(cls.$["branch-rate"]),
+            },
+            uncoveredLines,
+          });
+        }
+      }
+
+      packages.push({
+        name: pkg.$.name,
+        metrics: {
+          lineRate: parseFloat(pkg.$["line-rate"]),
+          branchRate: parseFloat(pkg.$["branch-rate"]),
+        },
+        classes,
+      });
+    }
+  }
+
+  return { overall, packages };
+}
+
+/**
+ * Group consecutive line numbers
+ */
+function groupConsecutiveLines(
+  lines: number[]
+): Array<{ startLine: number; endLine: number }> {
+  if (lines.length === 0) return [];
+
+  const sorted = [...lines].sort((a, b) => a - b);
+  const groups: Array<{ startLine: number; endLine: number }> = [];
+  let currentStart = sorted[0];
+  let currentEnd = sorted[0];
+
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === currentEnd + 1) {
+      currentEnd = sorted[i];
+    } else {
+      groups.push({ startLine: currentStart, endLine: currentEnd });
+      currentStart = sorted[i];
+      currentEnd = sorted[i];
+    }
+  }
+  groups.push({ startLine: currentStart, endLine: currentEnd });
+
+  return groups;
+}
+
+/**
+ * Generate coverage summary
+ */
+function generateCoverageSummary(
+  data: CoverageData,
+  namespaceFilter?: string
+): string {
+  let output = "";
+
+  if (namespaceFilter) {
+    output += `Coverage Summary for namespace: ${namespaceFilter}\n`;
+  } else {
+    output += "Coverage Summary: ";
+    output += `${(data.overall.lineRate * 100).toFixed(1)}% line | `;
+    output += `${(data.overall.branchRate * 100).toFixed(1)}% branch\n\n`;
+  }
+
+  // Filter packages by namespace if specified
+  const filteredPackages = namespaceFilter
+    ? data.packages.filter((pkg) => pkg.name.startsWith(namespaceFilter))
+    : data.packages;
+
+  if (filteredPackages.length === 0) {
+    output += `\nNo packages found matching namespace filter: ${namespaceFilter}\n`;
+    return output;
+  }
+
+  output += "By Module:\n";
+  for (const pkg of filteredPackages) {
+    const linePercent = (pkg.metrics.lineRate * 100).toFixed(1);
+    const branchPercent = (pkg.metrics.branchRate * 100).toFixed(1);
+    const warning = pkg.metrics.lineRate < 0.75 ? " ⚠️" : "";
+
+    const paddedName = pkg.name.padEnd(40);
+    output += `  ${paddedName}: ${linePercent}% line | ${branchPercent}% branch${warning}\n`;
+  }
+
+  // Find classes with lowest coverage
+  const allClasses = filteredPackages.flatMap((pkg) => pkg.classes);
+  if (allClasses.length > 0) {
+    const lowestCoverage = allClasses
+      .sort((a, b) => a.metrics.lineRate - b.metrics.lineRate)
+      .slice(0, 5);
+
+    output += "\nClasses with lowest coverage:\n";
+    lowestCoverage.forEach((cls, idx) => {
+      output += `  ${idx + 1}. ${cls.name} (${(cls.metrics.lineRate * 100).toFixed(1)}%)\n`;
+    });
+  }
+
+  return output;
+}
+
+/**
+ * Generate detailed coverage view for a specific class
+ */
+function generateDetailedCoverageView(
+  data: CoverageData,
+  className: string,
+  workingDir: string
+): string {
+  // Find all matching classes (partial match allowed)
+  const matchingClasses: ClassCoverage[] = [];
+
+  for (const pkg of data.packages) {
+    for (const cls of pkg.classes) {
+      if (cls.name.includes(className) || cls.name.endsWith(`.${className}`)) {
+        matchingClasses.push(cls);
+      }
+    }
+  }
+
+  if (matchingClasses.length === 0) {
+    return `Error: Class '${className}' not found in coverage data.\n\nAvailable classes:\n${data.packages
+      .flatMap((pkg) => pkg.classes.map((cls) => `  - ${cls.name}`))
+      .join("\n")}`;
+  }
+
+  // If multiple matches, show them and ask user to be more specific
+  if (matchingClasses.length > 1) {
+    let output = `Multiple classes match '${className}':\n\n`;
+    matchingClasses.forEach((cls, idx) => {
+      output += `  ${idx + 1}. ${cls.name} (${(cls.metrics.lineRate * 100).toFixed(1)}% coverage)\n`;
+    });
+    output += `\nPlease provide a more specific className to view detailed coverage.\n`;
+    output += `Tip: Use the full class name like 'MyNamespace.Calculator' or a more specific partial match.\n`;
+    return output;
+  }
+
+  const targetClass = matchingClasses[0];
+
+  let output = `Coverage for ${targetClass.name}:\n`;
+  output += `  ${(targetClass.metrics.lineRate * 100).toFixed(1)}% line | `;
+  output += `${(targetClass.metrics.branchRate * 100).toFixed(1)}% branch\n\n`;
+
+  if (targetClass.uncoveredLines.length === 0) {
+    output += "✓ All lines are covered!\n";
+    return output;
+  }
+
+  output += `Uncovered Lines in ${targetClass.filename}:\n\n`;
+
+  // Try to read source file
+  // targetClass.filename is already an absolute path from Cobertura XML
+  const sourceFilePath = path.isAbsolute(targetClass.filename)
+    ? targetClass.filename
+    : path.join(workingDir, targetClass.filename);
+  if (!fs.existsSync(sourceFilePath)) {
+    output += `Warning: Source file not found at ${sourceFilePath}\n`;
+    output += `Uncovered line numbers: ${targetClass.uncoveredLines.join(", ")}\n`;
+    return output;
+  }
+
+  const sourceLines = fs.readFileSync(sourceFilePath, "utf-8").split("\n");
+
+  // Group consecutive uncovered lines
+  const groups = groupConsecutiveLines(targetClass.uncoveredLines);
+
+  for (const group of groups) {
+    if (group.startLine === group.endLine) {
+      output += `  Line ${group.startLine}:\n`;
+    } else {
+      output += `  Lines ${group.startLine}-${group.endLine}:\n`;
+    }
+
+    for (let i = group.startLine; i <= group.endLine; i++) {
+      const lineContent = sourceLines[i - 1] || ""; // 0-indexed
+      output += `    ${i}: ${lineContent}\n`;
+    }
+    output += "\n";
+  }
+
+  return output;
+}
+
+/**
+ * Create an MCP server with .NET build and test tools
+ */
+const server = new Server(
+  {
+    name: "dotnet-adapter",
+    version: "0.1.0",
+  },
+  {
+    capabilities: {
+      tools: {},
+    },
+  }
+);
+
+/**
+ * Handler that lists available tools
+ */
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  return {
+    tools: [
+      {
+        name: "dotnet_build",
+        description:
+          "Build a .NET project with error-focused output. Suppresses normal build output and shows only errors for token efficiency. PREFER THIS over execute_command with 'dotnet build' for more concise, actionable results.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            project: {
+              type: "string",
+              description:
+                "Path to .csproj or .sln file relative to working directory. If not provided, will attempt to find one in the working directory.",
+            },
+            configuration: {
+              type: "string",
+              enum: ["Debug", "Release"],
+              description: "Build configuration (Debug or Release). Defaults to Debug.",
+              default: "Debug",
+            },
+            workingDirectory: {
+              type: "string",
+              description:
+                "Working directory for the build command. Defaults to the current directory.",
+            },
+          },
+        },
+      },
+      {
+        name: "dotnet_test",
+        description:
+          "Run .NET tests with flexible filtering and token-efficient output. Shows only test execution results, skipping verbose build output. PREFER THIS over execute_command with 'dotnet test' for cleaner test results and better filtering capabilities.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            project: {
+              type: "string",
+              description:
+                "Path to test .csproj file relative to working directory. If not provided, will attempt to find one.",
+            },
+            testMethod: {
+              type: "string",
+              description:
+                "Run a specific test method by exact name (e.g., 'MyTestMethod').",
+            },
+            testClass: {
+              type: "string",
+              description:
+                "Run all tests in a specific test class (e.g., 'MyTestClass').",
+            },
+            namespace: {
+              type: "string",
+              description:
+                "Run all tests under a specific namespace (e.g., 'MyProject.Tests.Unit').",
+            },
+            workingDirectory: {
+              type: "string",
+              description:
+                "Working directory for the test command. Defaults to the current directory.",
+            },
+          },
+        },
+      },
+      {
+        name: "dotnet_coverage",
+        description:
+          "Run .NET tests with code coverage analysis. Provides summary of coverage percentages by module, or detailed view showing uncovered lines for a specific class. PREFER THIS over execute_command with 'dotnet test --collect' for automatic coverage collection, conversion, and formatted analysis.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            project: {
+              type: "string",
+              description:
+                "Path to test .csproj file relative to working directory. If not provided, will attempt to find one.",
+            },
+            namespace: {
+              type: "string",
+              description:
+                "Filter coverage summary to show only classes in this namespace (e.g., 'MyApp.Services').",
+            },
+            className: {
+              type: "string",
+              description:
+                "Show detailed uncovered lines for this specific class. Supports partial matching (e.g., 'UserService' will find 'MyApp.Services.UserService').",
+            },
+            workingDirectory: {
+              type: "string",
+              description:
+                "Working directory for the coverage command. Defaults to the current directory.",
+            },
+          },
+        },
+      },
+      {
+        name: "dotnet_format",
+        description:
+          "Format .NET code files automatically using dotnet format. STRONGLY PREFER THIS over manually editing files to fix formatting/style issues like indentation, spacing, braces, or naming conventions. Use this when build errors mention formatting violations (IDE rules, code style) or when you need to apply consistent code style to specific files.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            project: {
+              type: "string",
+              description:
+                "Relative or absolute path to the MSBuild project or solution file (.csproj or .sln) to run code formatting on.",
+            },
+            include: {
+              type: "string",
+              description:
+                "A space-separated list of relative file or folder paths to include in formatting (e.g., 'Program.cs' or 'src/Utils.cs src/Models').",
+            },
+            verify: {
+              type: "boolean",
+              description:
+                "If true, checks if files are formatted without making changes. Returns exit code 0 if formatted, non-zero if formatting needed. Useful for testing before actual formatting.",
+              default: false,
+            },
+          },
+          required: ["project", "include"],
+        },
+      },
+    ],
+  };
+});
+
+/**
+ * Handler for tool execution
+ */
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const workingDir = String(
+    request.params.arguments?.workingDirectory || process.cwd()
+  );
+
+  switch (request.params.name) {
+    case "dotnet_build": {
+      const configuration = String(
+        request.params.arguments?.configuration || "Debug"
+      );
+      let projectPath = request.params.arguments?.project
+        ? String(request.params.arguments.project)
+        : undefined;
+
+      // If no project specified, try to find one
+      if (!projectPath) {
+        const { solutions, projects } = findDotnetProjects(workingDir);
+        if (solutions.length > 0) {
+          projectPath = solutions[0];
+        } else if (projects.length > 0) {
+          projectPath = projects[0];
+        } else {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Error: No .sln or .csproj file found in working directory. Please specify a project path.",
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      // Validate project exists
+      const fullProjectPath = path.resolve(workingDir, projectPath);
+      if (!fs.existsSync(fullProjectPath)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: Project file not found: ${projectPath}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const buildArgs = [
+        "build",
+        projectPath,
+        "--configuration",
+        configuration,
+        "--verbosity",
+        "minimal",
+        "--no-restore",
+      ];
+
+      const result = await executeDotnetCommand(buildArgs, workingDir);
+      const output = result.stdout + result.stderr;
+      const lines = output.split(/\r?\n/);
+
+      // Extract only error lines
+      const errorLines = lines.filter((line) => line.includes(": error "));
+
+      let responseText = `Building: ${projectPath}\nConfiguration: ${configuration}\n\n`;
+
+      if (errorLines.length > 0) {
+        responseText += "Build Errors:\n" + errorLines.join("\n");
+        responseText += "\n\nBuild failed.";
+      } else if (result.exitCode !== 0) {
+        responseText += "Build failed with no specific errors captured.\n\n";
+        responseText += output;
+      } else {
+        responseText += "✓ Build completed successfully!";
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: responseText,
+          },
+        ],
+        isError: result.exitCode !== 0,
+      };
+    }
+
+    case "dotnet_test": {
+      let projectPath = request.params.arguments?.project
+        ? String(request.params.arguments.project)
+        : undefined;
+
+      // If no project specified, try to find a test project
+      if (!projectPath) {
+        const { projects } = findDotnetProjects(workingDir);
+        const testProjects = projects.filter(
+          (p) =>
+            p.toLowerCase().includes("test") ||
+            p.toLowerCase().includes("spec")
+        );
+        if (testProjects.length > 0) {
+          projectPath = testProjects[0];
+        } else if (projects.length > 0) {
+          projectPath = projects[0];
+        } else {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Error: No test project file found in working directory. Please specify a project path.",
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      const testMethod = request.params.arguments?.testMethod
+        ? String(request.params.arguments.testMethod)
+        : undefined;
+      const testClass = request.params.arguments?.testClass
+        ? String(request.params.arguments.testClass)
+        : undefined;
+      const namespace = request.params.arguments?.namespace
+        ? String(request.params.arguments.namespace)
+        : undefined;
+
+      // Validate that at least one filter is provided
+      if (!testMethod && !testClass && !namespace) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Error: At least one filter parameter must be provided (testMethod, testClass, or namespace).",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Validate project exists
+      const fullProjectPath = path.resolve(workingDir, projectPath);
+      if (!fs.existsSync(fullProjectPath)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: Project file not found: ${projectPath}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Build the filter string
+      let filter = "";
+      let filterDescription = "";
+      if (testMethod) {
+        filter = `FullyQualifiedName~.${testMethod}`;
+        filterDescription = `Test method: ${testMethod}`;
+      } else if (testClass) {
+        filter = `FullyQualifiedName~.${testClass}.`;
+        filterDescription = `Test class: ${testClass}`;
+      } else if (namespace) {
+        filter = `FullyQualifiedName~${namespace}`;
+        filterDescription = `Namespace: ${namespace}`;
+      }
+
+      const testArgs = [
+        "test",
+        projectPath,
+        "--filter",
+        filter,
+        "--verbosity",
+        "minimal",
+        "--no-restore",
+      ];
+
+      const result = await executeDotnetCommand(testArgs, workingDir);
+      const output = result.stdout + result.stderr;
+      const lines = output.split(/\r?\n/);
+
+      // Find the start of test execution
+      let startIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].includes("Starting test execution, please wait...")) {
+          startIdx = i;
+          break;
+        }
+      }
+
+      let responseText = `Running tests from: ${projectPath}\nFilter: ${filterDescription}\n\n`;
+
+      // Extract error lines before test execution and test results after
+      const errorLines: string[] = [];
+      const testLines: string[] = [];
+
+      if (startIdx >= 0) {
+        // Capture errors before test execution
+        for (let i = 0; i < startIdx; i++) {
+          if (lines[i].includes(": error ")) {
+            errorLines.push(lines[i]);
+          }
+        }
+        // Capture test execution output
+        for (let i = startIdx; i < lines.length; i++) {
+          testLines.push(lines[i]);
+        }
+      } else {
+        // If pattern not found, capture everything
+        testLines.push(...lines);
+      }
+
+      if (errorLines.length > 0) {
+        responseText += "Build Errors:\n" + errorLines.join("\n") + "\n\n";
+      }
+
+      responseText += testLines.join("\n");
+
+      // Check for common issues
+      if (output.includes("No test matches the given testcase filter")) {
+        responseText +=
+          "\n\n⚠ No tests found matching the filter criteria.\nTips:\n- Check spelling of test/class/namespace name\n- Verify the test exists in the project";
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: responseText,
+          },
+        ],
+        isError: result.exitCode !== 0,
+      };
+    }
+
+    case "dotnet_coverage": {
+      let projectPath = request.params.arguments?.project
+        ? String(request.params.arguments.project)
+        : undefined;
+
+      // If no project specified, try to find a test project
+      if (!projectPath) {
+        const { projects } = findDotnetProjects(workingDir);
+        const testProjects = projects.filter(
+          (p) =>
+            p.toLowerCase().includes("test") ||
+            p.toLowerCase().includes("spec")
+        );
+        if (testProjects.length > 0) {
+          projectPath = testProjects[0];
+        } else if (projects.length > 0) {
+          projectPath = projects[0];
+        } else {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "Error: No test project file found in working directory. Please specify a project path.",
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
+      const namespace = request.params.arguments?.namespace
+        ? String(request.params.arguments.namespace)
+        : undefined;
+      const className = request.params.arguments?.className
+        ? String(request.params.arguments.className)
+        : undefined;
+
+      // Validate project exists
+      const fullProjectPath = path.resolve(workingDir, projectPath);
+      if (!fs.existsSync(fullProjectPath)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: Project file not found: ${projectPath}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Create temp directory for coverage results
+      const tempDir = path.join(workingDir, ".coverage-temp");
+      if (!fs.existsSync(tempDir)) {
+        fs.mkdirSync(tempDir, { recursive: true });
+      }
+
+      // Run tests with coverage collection using native .NET coverage
+      const coverageBinaryFile = path.join(tempDir, "output.coverage");
+      const testArgs = [
+        "test",
+        projectPath,
+        '--collect:"Code Coverage"',
+        `--results-directory:${tempDir}`,
+        "--verbosity",
+        "minimal",
+        "--no-restore",
+      ];
+
+      const result = await executeDotnetCommand(testArgs, workingDir);
+
+      if (result.exitCode !== 0) {
+        // Cleanup and return error
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error running tests for coverage:\n${result.stdout}\n${result.stderr}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Find the binary coverage file (.coverage)
+      let binaryCoverageFile: string | null = null;
+      try {
+        const files = fs.readdirSync(tempDir, { recursive: true });
+        for (const file of files) {
+          if (typeof file === 'string' && file.endsWith('.coverage')) {
+            binaryCoverageFile = path.join(tempDir, file);
+            break;
+          }
+        }
+      } catch (error) {
+        // Directory not accessible
+      }
+
+      if (!binaryCoverageFile || !fs.existsSync(binaryCoverageFile)) {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Error: Coverage file not generated. Ensure you have .NET SDK 6.0+ installed for native code coverage support.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Check if dotnet-coverage tool is installed
+      const checkToolResult = await executeDotnetCommand(["tool", "list", "--global"], workingDir);
+      const toolInstalled = checkToolResult.stdout.includes("dotnet-coverage");
+
+      if (!toolInstalled) {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Error: dotnet-coverage tool is not installed.\n\nThis tool is required to convert native .NET coverage files to Cobertura format.\n\nTo install, run:\n  dotnet tool install --global dotnet-coverage\n\nAfter installation, restart your IDE/terminal and try again.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      // Convert binary coverage to cobertura format using dotnet-coverage tool
+      const coberturaFile = path.join(tempDir, "coverage.cobertura.xml");
+      
+      // Call dotnet-coverage directly as a global tool, not through dotnet command
+      const convertResult = await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+        const proc = spawn("dotnet-coverage", [
+          "merge",
+          binaryCoverageFile,
+          "-o",
+          coberturaFile,
+          "-f",
+          "cobertura",
+        ], {
+          cwd: workingDir,
+          shell: true,
+        });
+
+        let stdout = "";
+        let stderr = "";
+
+        proc.stdout.on("data", (data) => {
+          stdout += data.toString();
+        });
+
+        proc.stderr.on("data", (data) => {
+          stderr += data.toString();
+        });
+
+        proc.on("close", (code) => {
+          resolve({
+            stdout,
+            stderr,
+            exitCode: code || 0,
+          });
+        });
+      });
+
+      if (convertResult.exitCode !== 0 || !fs.existsSync(coberturaFile)) {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error: Failed to convert coverage to Cobertura format.\n\nError details:\n${convertResult.stdout}\n${convertResult.stderr}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const coverageFile = coberturaFile;
+
+      try {
+        // Parse coverage data
+        const coverageData = await parseCoverageXml(coverageFile);
+
+        // Generate output based on mode
+        let output: string;
+        if (className) {
+          output = generateDetailedCoverageView(coverageData, className, workingDir);
+        } else {
+          output = generateCoverageSummary(coverageData, namespace);
+        }
+
+        // Cleanup temp directory
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: output,
+            },
+          ],
+        };
+      } catch (error) {
+        // Cleanup temp directory
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Error parsing coverage data: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+
+          case "dotnet_format": {
+            const include = request.params.arguments?.include
+              ? String(request.params.arguments.include)
+              : undefined;
+            const verify = request.params.arguments?.verify === true;
+            const projectPath = request.params.arguments?.project
+              ? String(request.params.arguments.project)
+              : undefined;
+      
+            if (!include) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: "Error: The 'include' parameter is required. Specify files or folders to format (e.g., 'Program.cs' or 'src/Utils').",
+                  },
+                ],
+                isError: true,
+              };
+            }
+            
+            if (!projectPath) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: "Error: The 'project' parameter is required. Specify the path to a .csproj or .sln file.",
+                  },
+                ],
+                isError: true,
+              };
+            }
+      
+            // Resolve the project path (can be relative or absolute)
+            const fullProjectPath = path.resolve(workingDir, projectPath);
+            
+            // Validate project exists
+            if (!fs.existsSync(fullProjectPath)) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `Error: Project file not found: ${projectPath}`,
+                  },
+                ],
+                isError: true,
+              };
+            }
+            
+            // Extract directory and basename from project path
+            const projectDir = path.dirname(fullProjectPath);
+            const projectFile = path.basename(fullProjectPath);
+      
+            // Build format command arguments
+            const formatArgs = ["format"];
+            formatArgs.push(projectFile);
+            formatArgs.push("--include", include);
+            formatArgs.push("--severity", "warn");
+            formatArgs.push("--no-restore");
+            formatArgs.push("--verbosity", "detailed");
+            
+            if (verify) {
+              formatArgs.push("--verify-no-changes");
+            }
+      
+            const result = await executeDotnetCommand(formatArgs, projectDir);
+            const output = result.stdout + result.stderr;
+      
+            let responseText = `${verify ? "Checking" : "Formatting"} files: ${include}\n`;
+            responseText += `Project: ${projectFile}\n`;
+            responseText += `Working directory: ${projectDir}\n`;
+            if (verify) {
+              responseText += `Mode: Verify (no changes will be made)\n`;
+            }
+            responseText += `\n`;
+      
+            if (verify) {
+              // In verify mode, non-zero exit means formatting is needed
+              if (result.exitCode !== 0) {
+                responseText += "⚠ Formatting changes needed!\n\n";
+                responseText += output;
+                responseText += "\n\nRun without 'verify' parameter to apply formatting.";
+              } else {
+                responseText += "✓ All files are properly formatted - no changes needed!";
+              }
+            } else {
+              // In format mode, handle normal formatting
+              if (result.exitCode !== 0) {
+                responseText += "Formatting failed:\n";
+                responseText += output;
+              } else {
+                // Parse output to see if any files were formatted
+                if (output.includes("Formatted code file") || output.includes("files formatted")) {
+                  responseText += output;
+                  responseText += "\n\n✓ Formatting complete!";
+                } else if (output.toLowerCase().includes("no files") || output.toLowerCase().includes("0 files")) {
+                  responseText += "✓ No formatting changes needed - all files are properly formatted!";
+                } else {
+                  responseText += output || "✓ Formatting complete!";
+                }
+              }
+            }
+      
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: responseText,
+                },
+              ],
+              isError: verify ? false : result.exitCode !== 0, // In verify mode, non-zero is informational, not an error
+            };
+          }
+
+    default:
+      throw new Error(`Unknown tool: ${request.params.name}`);
+  }
+});
+
+/**
+ * Start the server using stdio transport
+ */
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((error) => {
+  console.error("Server error:", error);
+  process.exit(1);
+});

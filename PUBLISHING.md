@@ -263,7 +263,6 @@ For quick sharing without GitHub or npm:
 
 Provide these instructions with the ZIP file:
 
-```
 1. Extract the ZIP file to your Roo Code MCP directory:
    - Windows: %APPDATA%\Roo-Code\MCP
    - macOS: ~/Library/Application Support/Roo-Code/MCP
@@ -276,22 +275,28 @@ Provide these instructions with the ZIP file:
 4. Build the server:
    npm run build
 
-5. Add to mcp_settings.json:
-   {
-     "mcpServers": {
-       "dotnet-adapter": {
-         "type": "stdio",
-         "command": "node",
-         "args": ["C:\\full\\path\\to\\dotnet-adapter\\build\\index.js"],
-         "disabled": false
-       }
-     }
-   }
+5. Go to the '...'->'MCP Servers'->'Edit Global MCP'
+![alt text](images/MCP Servers Settings Route.png)
 
-6. Restart Roo Code
+ and then add under 'mcpServers' the 'dotnet-adapter' like the following:
+
+{
+  "mcpServers": {
+    "dotnet-adapter": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "%APPDATA%\\Roo-Code\\MCP\\dotnet-adapter\\build\\index.js"
+      ],
+      "disabled": false
+    }
+  }
+}
+
+6. Click "Refresh MCP Servers" and you should see the server.
+![alt text](images/MCP Servers.png)
 
 See README.md in the extracted folder for more details.
-```
 
 ---
 
